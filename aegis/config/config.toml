@@ -1,0 +1,64 @@
+# Aegis Dynamic Defence Suite - Configuration (/etc/aegis/config.toml)
+
+[general]
+# Explicit daemon mode: "dry-run" (default, log only) or "enforce" (active signaling/blocking)
+mode = "dry-run"
+log_level = "info"
+quarantine_dir = "/var/lib/aegis/quarantine"
+
+[ipc]
+socket_path = "/run/aegis/aegis.sock"
+control_group = "aegis"
+allow_group_control = false
+
+[database]
+db_path = "/var/lib/aegis/aegis.db"
+event_log_path = "/var/lib/aegis/events.jsonl"
+event_log_max_size_mb = 10
+event_log_max_files = 5
+memory_event_buffer_size = 4096
+alerts_retention_days = 30
+alerts_max_rows = 20000
+explanations_retention_days = 90
+alert_dedup_window_secs = 600
+
+[scanner]
+fanotify_enabled = true
+fanotify_timeout_ms = 2000
+fanotify_mounts = ["/", "/home", "/tmp", "/dev/shm", "/var"]
+scand_socket = "/run/aegis-scand/scand.sock"
+clamd_socket = "/run/clamd.scan/clamd.sock"
+feeds_dir = "/var/lib/aegis/feeds"
+staging_dir = "/var/lib/aegis/staging"
+yara_rules_dir = "/var/lib/aegis/feeds/yara"
+custom_yara_dir = "/etc/aegis/yara.d"
+max_scan_file_size_mb = 64
+scheduled_scan_interval_hours = 24
+scheduled_scan_paths = ["/tmp", "/var/tmp"]
+
+[behavior]
+rules_dir = "/etc/aegis/rules.d"
+threshold_warn = 40
+threshold_suspend = 70
+threshold_kill = 100
+
+[network]
+app_firewall_prompt = false
+suricata_eve_path = "/var/log/suricata/eve.json"
+
+[ransomware]
+enable_canaries = true
+enable_btrfs_snapshots = true
+
+[ebpf]
+enabled = true
+btf_path = "/sys/kernel/btf/vmlinux"
+per_pid_burst = 25
+per_pid_rate_per_sec = 10
+max_tracked_processes = 16384
+# Kernel eBPF ring buffer size in bytes (power of two, 512 KiB to 64 MiB; default 4 MiB)
+ringbuf_bytes = 4194304
+# Bounded userspace single-FIFO eBPF event queue capacity (1024 to 1048576; default 65536)
+event_queue_capacity = 65536
+# Shared per-lookup timeout in ms across rpm -qf and rpm -Vf (50 to 5000; default 500)
+rpm_lookup_timeout_ms = 500

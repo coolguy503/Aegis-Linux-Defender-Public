@@ -1,0 +1,19 @@
+[Unit]
+Description=Aegis Desktop Notification Agent (KDE Plasma / freedesktop)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/aegis-notify --socket /run/aegis/aegis.sock
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+LockPersonality=true
+MemoryMax=128M
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

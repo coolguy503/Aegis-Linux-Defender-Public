@@ -1,0 +1,48 @@
+[Unit]
+Description=Aegis Threat Intelligence Unprivileged Staging Validator (Step 2/3)
+OnSuccess=aegis-update-apply.service
+
+[Service]
+Type=oneshot
+User=aegis-scand
+Group=aegis
+ExecStart=/usr/local/sbin/aegis-scand --validate-staging --config /etc/aegis/config.toml
+
+# Complete network isolation during untrusted feed parsing
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+
+# Strict sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/lib/aegis/staging/incoming /var/lib/aegis/feeds /etc/aegis
+ReadWritePaths=/var/lib/aegis/staging
+PrivateTmp=true
+PrivateDevices=true
+PrivateUsers=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=512M
+CPUQuota=80%
+LimitCORE=0
+
+# YARA-X compilation test runs here
+MemoryDenyWriteExecute=no
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module @raw-io @obsolete @debug @clock @cpu-emulation
+UMask=0027

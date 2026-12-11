@@ -1,0 +1,58 @@
+[Unit]
+Description=Aegis Minimal CAP_NET_ADMIN Firewall Micro-Daemon (nftables inet aegis)
+After=network-pre.target nftables.service
+Before=aegisd.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/sbin/aegis-netd
+Restart=on-failure
+RestartSec=1s
+StartLimitIntervalSec=0
+
+RuntimeDirectory=aegis-netd
+RuntimeDirectoryMode=0700
+
+# Host netns required for nftables AF_NETLINK; deny all IP traffic
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+# Strict filesystem and privilege sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ReadWritePaths=/run/aegis-netd
+
+# Least-privilege capability set: CAP_NET_ADMIN only
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=
+
+# Resource caps
+MemoryMax=64M
+TasksMax=16
+LimitCORE=0
+LimitNOFILE=256
+
+# Syscall and W^X hardening
+MemoryDenyWriteExecute=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @swap @reboot @module @raw-io @obsolete @debug @clock @cpu-emulation
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+# Aegis SELinux File Contexts (standalone semodule_package compatible)
+# Supports installation into either /usr/local/sbin or /usr/local/bin.
+
+/usr/local/s?bin/aegisd         --  system_u:object_r:aegisd_exec_t:s0
+/usr/local/s?bin/aegis-scand    --  system_u:object_r:aegis_scand_exec_t:s0
+/usr/local/s?bin/aegis-netd     --  system_u:object_r:aegis_netd_exec_t:s0
+/usr/local/s?bin/aegis-dnsd     --  system_u:object_r:aegis_dnsd_exec_t:s0
+/usr/local/s?bin/aegis-update   --  system_u:object_r:bin_t:s0
+/usr/local/s?bin/aegisctl       --  system_u:object_r:bin_t:s0
+/usr/local/s?bin/aegis-notify   --  system_u:object_r:bin_t:s0
+
+/etc/aegis(/.*)?                    system_u:object_r:aegis_etc_t:s0
+/var/lib/aegis(/.*)?                system_u:object_r:aegis_var_lib_t:s0
+/var/log/aegis(/.*)?                system_u:object_r:aegis_log_t:s0
+/run/aegis(/.*)?                    system_u:object_r:aegis_var_run_t:s0
+/run/aegis-scand(/.*)?              system_u:object_r:aegis_scand_var_run_t:s0
+/run/aegis-netd(/.*)?               system_u:object_r:aegis_netd_var_run_t:s0

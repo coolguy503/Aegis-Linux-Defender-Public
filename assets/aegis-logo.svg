@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Aegis Dynamic Defence Shield Logo">
+  <defs>
+    <linearGradient id="shield-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="shield-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="inner-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer geometric shield -->
+  <path
+    d="M128 16 L220 50 L220 124 C220 182 178 224 128 242 C78 224 36 182 36 124 L36 50 Z"
+    fill="url(#shield-bg)"
+    stroke="url(#shield-rim)"
+    stroke-width="10"
+    stroke-linejoin="round"
+  />
+
+  <!-- Subtle inner bevel -->
+  <path
+    d="M128 32 L204 60 L204 123 C204 172 169 208 128 224 C87 208 52 172 52 123 L52 60 Z"
+    fill="none"
+    stroke="#334155"
+    stroke-width="3"
+    stroke-linejoin="round"
+  />
+
+  <!-- Stylized geometric Aegis 'A' + defence chevron -->
+  <polygon
+    points="128,58 178,180 156,180 144,149 112,149 100,180 78,180"
+    fill="url(#inner-accent)"
+  />
+  <!-- Inner negative cutout forming the 'A' apex -->
+  <polygon
+    points="128,92 138,131 118,131"
+    fill="#0f172a"
+  />
+  <!-- Lower stabilizing emerald bar -->
+  <polygon
+    points="114,164 142,164 128,196"
+    fill="#059669"
+  />
+</svg>

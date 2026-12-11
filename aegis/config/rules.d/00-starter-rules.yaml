@@ -1,0 +1,287 @@
+# ==============================================================================
+# Aegis Stage 4.5 Starter Behavior Rules (/etc/aegis/rules.d/00-starter-rules.yaml)
+#
+# Security & Identity Contract:
+#   - Directory /etc/aegis/rules.d must be root:root (mode 0755) and not a symlink.
+#   - Every *.yaml file must be a regular file owned by root:root with no
+#     group/other write bits (mode 0644 or 0640).
+#   - Programs are identified strictly by resolved canonical executable path
+#     (`exe_path_globs`), verified RPM package ownership (`rpm_packages` with
+#     `require_rpm_verified: true`), or SHA256 digest (`sha256_in`).
+#   - `comm` is never used for rule matching or allow_if exceptions (display-only).
+# ==============================================================================
+
+rules:
+  # 1. Execution from temporary directory followed by outbound network connect
+  - id: exec_from_temp_then_connect
+    description: >
+      Process executed a binary located in /tmp, /dev/shm, or /var/tmp and
+      subsequently initiated an outbound AF_INET/AF_INET6 connection.
+    severity: high
+    score: 55
+    window_sec: 120
+    conditions:
+      - event_type: exec
+        path_globs:
+          - "/tmp/*"
+          - "/dev/shm/*"
+          - "/var/tmp/*"
+      - event_type: net_connect
+    allow_if: []
+
+  # 2. Non-browser binary reading sensitive browser profile data
+  - id: non_browser_reading_browser_profile
+    description: >
+      A non-browser executable opened sensitive browser profile files
+      (cookies, saved logins, or key databases).
+    severity: high
+    score: 50
+    window_sec: 60
+    conditions:
+      - event_type: sensitive_open
+        path_globs:
+          - "*/.mozilla/firefox/*"
+          - "*/.config/google-chrome/*"
+          - "*/.config/chromium/*"
+          - "*/.config/BraveSoftware/*"
+    allow_if:
+      - exe_path_globs:
+          - "/usr/lib64/firefox/*"
+          - "/usr/lib/firefox/*"
+          - "/usr/lib64/chromium-browser/*"
+          - "/opt/google/chrome/*"
+          - "/opt/brave.com/brave/*"
+        rpm_packages:
+          - "firefox"
+          - "chromium"
+          - "google-chrome*"
+          - "brave-browser"
+        require_rpm_verified: true
+        require_clean_lineage: true
+      - ancestor_exe_globs:
+          - "/usr/lib64/firefox/*"
+          - "/usr/lib64/chromium-browser/*"
+          - "/opt/google/chrome/*"
+          - "/opt/brave.com/brave/*"
+        ancestor_rpm_packages:
+          - "firefox"
+          - "chromium"
+          - "google-chrome*"
+          - "brave-browser"
+        require_clean_lineage: true
+
+  # 3. Shell or scripting interpreter spawned by browser, office suite, or PDF viewer
+  - id: shell_spawned_by_browser_or_doc_viewer
+    description: >
+      An interactive shell, scripting interpreter, or network utility was
+      spawned as a descendant of a browser, office suite, or PDF viewer binary.
+    severity: critical
+    score: 75
+    window_sec: 60
+    conditions:
+      - event_type: exec
+        exe_path_globs:
+          - "/usr/bin/sh"
+          - "/usr/bin/bash"
+          - "/usr/bin/dash"
+          - "/usr/bin/zsh"
+          - "/usr/bin/fish"
+          - "/usr/bin/python*"
+          - "/usr/bin/perl"
+          - "/usr/bin/nc"
+          - "/usr/bin/ncat"
+          - "/usr/bin/socat"
+          - "/bin/sh"
+          - "/bin/bash"
+        ancestor_exe_globs:
+          - "/usr/lib64/firefox/*"
+          - "/usr/lib/firefox/*"
+          - "/usr/lib64/chromium-browser/*"
+          - "/opt/google/chrome/*"
+          - "/opt/brave.com/brave/*"
+          - "/usr/lib64/libreoffice/program/*"
+          - "/usr/bin/evince"
+          - "/usr/bin/okular"
+          - "/usr/bin/zathura"
+          - "/usr/bin/xpdf"
+    allow_if: []
+
+  # 4. Reverse shell sequence (connect -> dup2 to stdio -> shell exec)
+  - id: reverse_shell_sequence
+    description: >
+      Outbound network connection followed by stdio file descriptor redirection
+      (dup2/dup3 onto fd 0..2) and execution of a shell binary.
+    severity: critical
+    score: 100
+    window_sec: 60
+    conditions:
+      - event_type: net_connect
+      - event_type: dup_stdio
+        require_fd_is_socket: true
+      - event_type: exec
+        exe_path_globs:
+          - "/usr/bin/sh"
+          - "/usr/bin/bash"
+          - "/usr/bin/dash"
+          - "/usr/bin/zsh"
+          - "/usr/bin/ash"
+          - "/usr/bin/ksh"
+          - "/usr/bin/fish"
+          - "/bin/sh"
+          - "/bin/bash"
+    allow_if: []
+
+  # 5. Fileless execution (memfd_create followed by execution from /memfd or /proc/self/fd)
+  - id: fileless_memfd_exec
+    description: >
+      Anonymous memory file creation (memfd_create) followed by in-memory
+      execution (/memfd:*, /proc/*/fd/*, or /dev/fd/*) within the same tree.
+    severity: critical
+    score: 90
+    window_sec: 120
+    conditions:
+      - event_type: memfd_create
+      - event_type: exec
+        path_globs:
+          - "/memfd:*"
+          - "*/memfd:*"
+          - "/proc/*/fd/*"
+          - "/dev/fd/*"
+    allow_if: []
+
+  # 6. Suspicious RWX / mprotect PROT_EXEC by unverified binary or suspicious lineage
+  - id: suspicious_rwx_or_mprotect_exec
+    description: >
+      Memory pages marked executable (mprotect PROT_EXEC or mmap RWX) by an
+      unverified binary or a process with a suspicious lineage.
+    severity: high
+    score: 45
+    window_sec: 60
+    score_only_standalone: true
+    conditions:
+      - event_type: mprotect_or_mmap_exec
+    allow_if:
+      - rpm_packages:
+          - "*"
+        require_rpm_verified: true
+        require_clean_lineage: true
+
+  # 7. Persistence file write by non-package-manager, non-editor binary
+  - id: persistence_write_untrusted
+    description: >
+      Write-intent open of shell rc files, autostart, systemd units, cron,
+      authorized_keys, or ld.so.preload by an untrusted binary.
+    severity: high
+    score: 65
+    window_sec: 60
+    conditions:
+      - event_type: persistence_write
+        path_globs:
+          - "*/.bashrc"
+          - "*/.bash_profile"
+          - "*/.profile"
+          - "*/.zshrc"
+          - "*/.config/autostart*"
+          - "*/.config/systemd/user*"
+          - "*/.config/environment.d*"
+          - "*/.ssh/authorized_keys"
+          - "/etc/cron*"
+          - "/var/spool/cron*"
+          - "/etc/systemd/system*"
+          - "/etc/ld.so.preload"
+          - "/etc/profile.d*"
+    allow_if:
+      - exe_path_globs:
+          - "/usr/bin/dnf*"
+          - "/usr/bin/rpm"
+          - "/usr/libexec/packagekitd"
+          - "/usr/bin/rpm-ostree"
+          - "/usr/lib/systemd/systemd*"
+          - "/usr/bin/nvim"
+          - "/usr/bin/vim*"
+          - "/usr/bin/vi"
+          - "/usr/bin/nano"
+          - "/usr/bin/kwrite"
+          - "/usr/bin/kate"
+          - "/usr/bin/emacs*"
+          - "/usr/share/codium/codium"
+          - "/usr/share/code/code"
+        rpm_packages:
+          - "dnf5"
+          - "dnf"
+          - "rpm"
+          - "PackageKit"
+          - "rpm-ostree"
+          - "systemd"
+          - "neovim"
+          - "vim-enhanced"
+          - "vim-minimal"
+          - "nano"
+          - "kwrite"
+          - "kate"
+          - "emacs*"
+          - "codium"
+          - "code"
+        require_rpm_verified: true
+        require_clean_lineage: true
+
+  # 8. ptrace of non-child target by non-debugger binary
+  - id: ptrace_non_child_by_non_debugger
+    description: >
+      Process invoked ptrace against a non-child process from a binary that is
+      not a verified system debugger or crash handler.
+    severity: high
+    score: 70
+    window_sec: 60
+    conditions:
+      - event_type: ptrace
+        require_non_child_target: true
+        allow_same_flatpak_instance: true
+    allow_if:
+      - exe_path_globs:
+          - "/usr/bin/gdb"
+          - "/usr/libexec/gdb"
+          - "/usr/bin/lldb"
+          - "/usr/bin/strace"
+          - "/usr/bin/ltrace"
+          - "/usr/bin/perf"
+          - "/usr/bin/dlv"
+          - "/usr/lib/systemd/systemd-coredump"
+          - "/usr/libexec/abrt-hook-ccpp"
+        rpm_packages:
+          - "gdb"
+          - "gdb-headless"
+          - "lldb"
+          - "strace"
+          - "ltrace"
+          - "perf"
+          - "delve"
+          - "systemd-udev"
+          - "systemd"
+          - "abrt-addon-ccpp"
+        require_rpm_verified: true
+        require_clean_lineage: true
+
+  # 9. File chmod +x in temporary/Downloads directory followed by execution
+  - id: chmod_exec_then_exec_temp
+    description: >
+      A file in /tmp, /dev/shm, /var/tmp, or ~/Downloads was marked executable
+      (chmod/fchmodat +x) and subsequently executed.
+    severity: high
+    score: 60
+    window_sec: 120
+    conditions:
+      - event_type: chmod_exec
+        path_globs:
+          - "/tmp/*"
+          - "/dev/shm/*"
+          - "/var/tmp/*"
+          - "*/Downloads/*"
+      - event_type: exec
+        path_globs:
+          - "/tmp/*"
+          - "/dev/shm/*"
+          - "/var/tmp/*"
+          - "*/Downloads/*"
+        same_path_as_previous: true
+    allow_if: []

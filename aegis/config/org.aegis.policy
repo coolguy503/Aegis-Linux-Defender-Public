@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Aegis Security Daemon</vendor>
+  <vendor_url>https://localhost/aegis</vendor_url>
+
+  <action id="org.aegis.allow.manage">
+    <description>Manage Aegis Allowlist Entries</description>
+    <message>Authentication is required to add or remove Aegis allowlist exceptions.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.aegis.quarantine.restore">
+    <description>Restore a Quarantined File</description>
+    <message>Authentication is required to restore a quarantined file to the filesystem.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.aegis.process.resume">
+    <description>Resume a Suspended Process Tree</description>
+    <message>Authentication is required to resume (SIGCONT) a suspended process tree.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.aegis.rules.manage">
+    <description>Disable or Enable Behavior Rules or Unblock IPs</description>
+    <message>Authentication is required to disable a behavior rule or unblock an IP address.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Timer for Aegis Threat Intelligence & Signature Updates
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+Unit=aegis-update.service
+
+[Install]
+WantedBy=timers.target

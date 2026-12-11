@@ -1,0 +1,35 @@
+[package]
+name = "aegisd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "aegisd"
+path = "src/main.rs"
+
+[dependencies]
+aegis-common = { path = "../aegis-common" }
+anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+ipnet.workspace = true
+libbpf-rs.workspace = true
+libc.workspace = true
+nix.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-journald.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[build-dependencies]
+libbpf-cargo.workspace = true

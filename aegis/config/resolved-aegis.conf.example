@@ -1,0 +1,28 @@
+# Aegis Reversible systemd-resolved Drop-In Example
+#
+# Target path on Fedora host (optional, opt-in):
+#   /etc/systemd/resolved.conf.d/50-aegis-dns.conf
+#
+# CRITICAL LOOP-PREVENTION PREREQUISITE:
+#   Before installing this drop-in, verify /etc/aegis/config.toml has [dns]:
+#     listen_addr   = "127.0.0.55:5354"
+#     upstream_addr = "<NOT 127.0.0.53:53>"  # e.g. "1.1.1.1:53" or local DoT stub "127.0.0.56:5355"
+#   Setting upstream_addr = "127.0.0.53:53" while systemd-resolved forwards to
+#   127.0.0.55:5354 creates an infinite DNS forwarding loop.
+#
+# WHY DNSOverTLS=opportunistic (NEVER DNSOverTLS=yes here):
+#   aegis-dnsd listens on loopback 127.0.0.55:5354 using plain UDP/TCP DNS and
+#   does not terminate TLS itself. Setting DNSOverTLS=yes causes systemd-resolved
+#   to attempt TLS handshakes against 127.0.0.55:5354 and fail resolution.
+#   For encrypted upstream DoT, chain aegis-dnsd -> local stubby/unbound on
+#   127.0.0.56:5355 -> 1.1.1.1:853 (see docs/dns-routing.md).
+#
+# Instant 1-command rollback:
+#   sudo rm -f /etc/systemd/resolved.conf.d/50-aegis-dns.conf && sudo systemctl restart systemd-resolved
+
+[Resolve]
+DNS=127.0.0.55:5354
+FallbackDNS=1.1.1.1#cloudflare-dns.com 9.9.9.9#dns.quad9.net
+DNSOverTLS=opportunistic
+# Uncomment ONLY after verifying `dig @127.0.0.55 -p 5354 fedoraproject.org` succeeds:
+# Domains=~.

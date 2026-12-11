@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""aegis-notify: Unprivileged user-session desktop notification agent for Aegis.
+
+Subscribes to live events on `/run/aegis/aegis.sock`, presents escaped KDE Plasma /
+freedesktop notifications over a persistent GIO `GDBusConnection`, and routes
+operator button clicks back to `aegisd` through a strict IPC command allowlist.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import signal
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+# Ensure sibling `aegis_notify` package is importable when invoked directly from `notify/aegis-notify`.
+_NOTIFY_ROOT = str(Path(__file__).resolve().parent)
+if _NOTIFY_ROOT not in sys.path:
+    sys.path.insert(0, _NOTIFY_ROOT)
+
+from aegis_notify.agent import DEFAULT_UI_BIN, AegisNotifyAgent  # noqa: E402
+from aegis_notify.dbus_backend import (  # noqa: E402
+    DEFAULT_GDBUS_BIN,
+    GdbusNotificationBackend,
+    GioDbusNotificationBackend,
+    NotificationBackend,
+)
+from aegis_notify.ipc_client import DEFAULT_SOCKET_PATH, NotifyIpcClient  # noqa: E402
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="aegis-notify",
+        description="Aegis user-session desktop notification agent (KDE Plasma / freedesktop)",
+    )
+    parser.add_argument(
+        "--socket",
+        default=os.environ.get("AEGIS_SOCKET", DEFAULT_SOCKET_PATH),
+        help=f"Path to aegisd Unix domain socket (default: {DEFAULT_SOCKET_PATH})",
+    )
+    parser.add_argument(
+        "--ui-bin",
+        default=os.environ.get("AEGIS_UI_BIN", DEFAULT_UI_BIN),
+        help=f"Path to aegis-ui executable for Details button (default: {DEFAULT_UI_BIN})",
+    )
+    parser.add_argument(
+        "--backend",
+        default="gio",
+        choices=["gio", "gdbus"],
+        help="D-Bus notification backend: persistent 'gio' (default) or legacy 'gdbus'",
+    )
+    parser.add_argument(
+        "--gdbus-bin",
+        default=DEFAULT_GDBUS_BIN,
+        help=f"Path to gdbus binary when using --backend gdbus (default: {DEFAULT_GDBUS_BIN})",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity (default: INFO)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
+    ipc_client = NotifyIpcClient(socket_path=args.socket)
+    backend: NotificationBackend
+    if args.backend == "gdbus":
+        backend = GdbusNotificationBackend(gdbus_bin=args.gdbus_bin)
+    else:
+        backend = GioDbusNotificationBackend()
+    agent = AegisNotifyAgent(
+        ipc_client=ipc_client,
+        backend=backend,
+        ui_bin=args.ui_bin,
+    )
+
+    def _handle_signal(signum: int, _frame: object) -> None:
+        logging.getLogger("aegis_notify").info(
+            "received signal %d; shutting down cleanly", signum
+        )
+        agent.request_stop()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    agent.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

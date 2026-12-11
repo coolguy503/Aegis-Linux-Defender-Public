@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""aegis-ui: Read-only PySide6 desktop dashboard for the Aegis dynamic defence daemon.
+
+Connects exclusively over /run/aegis/aegis.sock using strictly read-only JSON-lines IPC,
+or runs offline with synthetic data when invoked with `--demo`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+# Ensure sibling `aegis_ui` package is importable when launched directly from `ui/aegis-ui`.
+_UI_ROOT = str(Path(__file__).resolve().parent)
+if _UI_ROOT not in sys.path:
+    sys.path.insert(0, _UI_ROOT)
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from aegis_ui.ipc_client import DEFAULT_SOCKET_PATH  # noqa: E402
+from aegis_ui.main_window import (  # noqa: E402
+    AegisMainWindow,
+    SingleInstanceBridge,
+    default_instance_server_name,
+    try_notify_existing_instance,
+    validate_alert_id,
+)
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="aegis-ui",
+        description="PySide6 desktop dashboard for aegisd",
+    )
+    parser.add_argument(
+        "--socket",
+        default=os.environ.get("AEGIS_SOCKET", DEFAULT_SOCKET_PATH),
+        help=f"Path to aegisd Unix domain socket (default: {DEFAULT_SOCKET_PATH})",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run offline with synthetic demo telemetry (no daemon socket required)",
+    )
+    parser.add_argument(
+        "--poll-ms",
+        type=int,
+        default=3000,
+        help="Polling interval in milliseconds for daemon state polling (default: 3000)",
+    )
+    parser.add_argument(
+        "--alert-id",
+        default=None,
+        help="Optional alert UUID to focus and explain immediately in the Alerts tab",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    safe_alert_id = validate_alert_id(args.alert_id)
+    app = QApplication([sys.argv[0]])
+    app.setApplicationName("aegis-ui")
+    app.setOrganizationName("Aegis")
+
+    bridge: Optional[SingleInstanceBridge] = None
+    if not args.demo:
+        server_name = default_instance_server_name()
+        if try_notify_existing_instance(server_name, safe_alert_id):
+            return 0
+
+    window = AegisMainWindow(
+        socket_path=args.socket,
+        demo=args.demo,
+        poll_ms=args.poll_ms,
+        start_workers=True,
+        initial_alert_id=safe_alert_id,
+    )
+    if not args.demo:
+        bridge = SingleInstanceBridge(default_instance_server_name(), window.focus_alert, parent=window)
+        bridge.start()
+        window.attach_single_instance_bridge(bridge)
+
+    app.aboutToQuit.connect(window.shutdown)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

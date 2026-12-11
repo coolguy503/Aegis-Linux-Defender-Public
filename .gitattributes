@@ -1,0 +1,8 @@
+# Keep GitHub Linguist statistics accurate (vmlinux.h is a 3.6 MB kernel BTF dump)
+aegis/crates/aegisd/src/bpf/vmlinux.h linguist-generated=true linguist-vendored=true
+aegis/Cargo.lock linguist-generated=true
+
+# Extensionless Python entrypoints
+aegis/cli/aegisctl linguist-language=Python
+aegis/ui/aegis-ui linguist-language=Python
+aegis/notify/aegis-notify linguist-language=Python

@@ -1,0 +1,65 @@
+[Unit]
+Description=Aegis Unprivileged Static Scan Worker (SCM_RIGHTS + YARA-X)
+Before=aegisd.service
+
+[Service]
+Type=simple
+User=aegis-scand
+Group=aegis
+ExecStart=/usr/local/sbin/aegis-scand --config /etc/aegis/config.toml
+Restart=always
+RestartSec=500ms
+StartLimitIntervalSec=0
+
+RuntimeDirectory=aegis-scand
+RuntimeDirectoryMode=0750
+
+# Complete network isolation
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+
+# Filesystem & privilege sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectHostname=yes
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+ReadOnlyPaths=/var/lib/aegis/feeds /etc/aegis
+ReadWritePaths=/run/aegis-scand -/run/clamd.scan
+
+# Zero capabilities
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Resource caps (memory, CPU, tasks, core dumps)
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=80%
+TasksMax=32
+LimitCORE=0
+LimitFSIZE=0
+LimitNOFILE=1024
+
+# Kernel / syscall hardening (MemoryDenyWriteExecute=no ONLY on this worker for yara-x WASM JIT)
+MemoryDenyWriteExecute=no
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module @raw-io @obsolete @debug @clock @cpu-emulation
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

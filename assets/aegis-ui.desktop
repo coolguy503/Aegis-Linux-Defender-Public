@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Aegis Dynamic Defence
+GenericName=Security Monitor & Defence Dashboard
+Comment=Offline-first dynamic defence dashboard for Fedora (eBPF, fanotify, YARA-X, Btrfs)
+Exec=/usr/local/bin/aegis-ui
+TryExec=/usr/local/bin/aegis-ui
+Icon=aegis
+Terminal=false
+Categories=System;Security;Monitor;
+Keywords=security;edr;ebpf;antivirus;ransomware;firewall;selinux;aegis;
+StartupWMClass=aegis-ui

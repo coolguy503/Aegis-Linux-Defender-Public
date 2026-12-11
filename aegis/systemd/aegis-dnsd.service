@@ -1,0 +1,59 @@
+[Unit]
+Description=Aegis Unprivileged Loopback Filtering DNS Resolver
+After=network-online.target aegisd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aegis-dnsd
+Group=aegis-dnsd
+SupplementaryGroups=aegis
+ExecStart=/usr/local/sbin/aegis-dnsd --config /etc/aegis/config.toml
+Restart=on-failure
+RestartSec=1s
+StartLimitIntervalSec=0
+
+# Loopback listener (127.0.0.55:5354) + upstream DNS + aegisd UNIX socket
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Strict filesystem and privilege sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+ReadOnlyPaths=/var/lib/aegis/feeds /etc/aegis
+ReadWritePaths=-/run/aegis
+
+# Zero capabilities (binds unprivileged loopback port > 1024)
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Resource caps
+MemoryMax=128M
+TasksMax=32
+LimitCORE=0
+LimitNOFILE=1024
+
+# Syscall and W^X hardening
+MemoryDenyWriteExecute=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module @raw-io @obsolete @debug @clock @cpu-emulation
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

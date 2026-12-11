@@ -1,0 +1,1487 @@
+#!/usr/bin/env python3
+"""aegisctl: Command-line interface for the Aegis dynamic defence daemon.
+
+Communicates with aegisd exclusively over /run/aegis/aegis.sock using JSON-lines.
+Contains zero FFI/PyO3 bindings so a UI/CLI crash can never affect aegisd.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+DEFAULT_SOCKET_PATH = "/run/aegis/aegis.sock"
+
+
+class IpcClientError(Exception):
+    """Raised when communication with aegisd fails or returns an error status."""
+
+
+def send_request(socket_path: str, payload: Dict[str, Any], timeout: float = 120.0) -> Dict[str, Any]:
+    """Sends a single JSON-line command to aegisd and returns the parsed response."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(socket_path)
+            line = json.dumps(payload, separators=(",", ":")) + "\n"
+            sock.sendall(line.encode("utf-8"))
+
+            with sock.makefile("r", encoding="utf-8") as reader:
+                raw_response = reader.readline()
+                if not raw_response:
+                    raise IpcClientError("aegisd closed the connection without responding")
+                return json.loads(raw_response)
+    except FileNotFoundError as exc:
+        raise IpcClientError(
+            f"Socket '{socket_path}' not found. Is aegisd.service running?"
+        ) from exc
+    except PermissionError as exc:
+        raise IpcClientError(
+            f"Permission denied connecting to '{socket_path}'. "
+            "Ensure your user is in the 'aegis' group (run 'newgrp aegis') or run with sudo."
+        ) from exc
+    except OSError as exc:
+        raise IpcClientError(f"Socket communication error: {exc}") from exc
+
+
+def stream_events(socket_path: str) -> None:
+    """Subscribes to the read-only live event stream and prints events until interrupted."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(socket_path)
+            req = json.dumps({"cmd": "subscribe_events"}) + "\n"
+            sock.sendall(req.encode("utf-8"))
+
+            with sock.makefile("r", encoding="utf-8") as reader:
+                first_line = reader.readline()
+                if not first_line:
+                    raise IpcClientError("Connection closed before stream started")
+                header = json.loads(first_line)
+                if header.get("status") == "error":
+                    raise IpcClientError(header.get("message", "Subscription rejected"))
+
+                print(f"[*] {header.get('message', 'Subscribed')} (Press Ctrl+C to exit)")
+                for line in reader:
+                    msg = json.loads(line)
+                    if msg.get("status") == "stream_event":
+                        ev = msg["event"]
+                        print_event(ev)
+    except FileNotFoundError as exc:
+        raise IpcClientError(
+            f"Socket '{socket_path}' not found. Is aegisd.service running?"
+        ) from exc
+    except PermissionError as exc:
+        raise IpcClientError(
+            f"Permission denied connecting to '{socket_path}'."
+        ) from exc
+    except KeyboardInterrupt:
+        print("\n[*] Detached from event stream.")
+
+
+def print_event(ev: Dict[str, Any]) -> None:
+    """Formats a single AegisEvent record for terminal display."""
+    ts = ev.get("timestamp", "")
+    sev = ev.get("severity", "info").upper()
+    src = ev.get("source", "core")
+    pid = ev.get("pid")
+    proc = ev.get("process_name") or "-"
+    summary = ev.get("summary", "")
+    pid_str = f"pid={pid} ({proc})" if pid is not None else f"proc={proc}"
+    print(f"[{ts}] [{sev:8}] [{src:15}] {pid_str}: {summary}")
+
+
+def _format_ringbuf_size(rb_bytes: int) -> str:
+    if rb_bytes <= 0:
+        return "4 MiB"
+    if rb_bytes >= 1024 * 1024 and rb_bytes % (1024 * 1024) == 0:
+        return f"{rb_bytes // (1024 * 1024)} MiB"
+    return f"{rb_bytes // 1024} KiB"
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    resp = send_request(args.socket, {"cmd": "status"})
+    if resp.get("status") != "ok":
+        raise IpcClientError(resp.get("message", "Unknown error"))
+
+    data: Dict[str, Any] = resp.get("data", {})
+    mode_str = "DRY-RUN (log only)" if data.get("dry_run") else "ENFORCING"
+    fan_timeouts = int(data.get("fanotify_exec_timeouts") or 0)
+    fan_str = (
+        f"ACTIVE (FAN_OPEN_EXEC_PERM, {fan_timeouts} timeouts)"
+        if data.get("fanotify_active")
+        else f"INACTIVE ({fan_timeouts} timeouts)"
+    )
+    scand_pid = data.get("scand_pid")
+    scand_str = (
+        f"ONLINE (pid={scand_pid}, unprivileged SCM_RIGHTS worker)"
+        if data.get("scand_online")
+        else "OFFLINE (degraded fail-open)"
+    )
+    rb_bytes = int(data.get("ebpf_ringbuf_bytes") or (4 * 1024 * 1024))
+    rb_str = _format_ringbuf_size(rb_bytes)
+    ebpf_str = f"{data.get('ebpf_status')} (ringbuf={rb_str})"
+    clam_str = "CONNECTED" if data.get("clamd_available") else "OFFLINE (fallback to SHA256+YARA)"
+    print("=== Aegis Daemon Status ===")
+    print(f"Version             : {data.get('version')}")
+    print(f"Mode                : {mode_str}")
+    print(f"Uptime              : {data.get('uptime_seconds')}s")
+    print(f"fanotify Exec Hook  : {fan_str}")
+    print(f"eBPF Sensors        : {ebpf_str}")
+    q_depth = int(data.get("ebpf_queue_depth") or 0)
+    q_cap = int(data.get("ebpf_queue_capacity") or 0)
+    if q_cap > 0:
+        print(f"eBPF Event Queue    : {q_depth}/{q_cap} pending")
+    tree_size = data.get("tracked_processes_count", 0)
+    tree_cap = data.get("proc_tree_max_entries", 0)
+    tree_evictions = data.get("proc_tree_evictions", 0)
+    cap_str = f"/{tree_cap}" if tree_cap else ""
+    print(f"Process Tree (LRU)  : {tree_size}{cap_str} active processes ({tree_evictions} evictions)")
+    print(
+        f"Behavior Engine     : {data.get('behavior_rules_loaded', 0)} rules active "
+        f"({data.get('active_behavior_trees', 0)} scored trees)"
+    )
+    suspended = data.get("suspended_trees_count")
+    suspended_str = "n/a (not tracked yet)" if suspended is None else str(suspended)
+    print(f"Suspended Trees     : {suspended_str}")
+    dropped_by_kind = data.get("ebpf_dropped_by_kind") or {}
+    nonzero_kinds = sorted(
+        ((str(k), int(v)) for k, v in dropped_by_kind.items() if int(v) > 0),
+        key=lambda item: (-item[1], item[0]),
+    )
+    kind_suffix = (
+        f"; {', '.join(f'{k}={v}' for k, v in nonzero_kinds)}"
+        if nonzero_kinds
+        else ""
+    )
+    print(
+        f"Dropped (Kernel RB) : {data.get('ebpf_dropped_events', 0)} "
+        f"(events_rb={rb_str} reserve failures{kind_suffix})"
+    )
+    us_dropped = int(data.get("ebpf_userspace_dropped_events") or 0)
+    us_dropped_by_kind = data.get("ebpf_userspace_dropped_by_kind") or {}
+    us_nonzero_kinds = sorted(
+        ((str(k), int(v)) for k, v in us_dropped_by_kind.items() if int(v) > 0),
+        key=lambda item: (-item[1], item[0]),
+    )
+    us_kind_suffix = (
+        f" ({', '.join(f'{k}={v}' for k, v in us_nonzero_kinds)})"
+        if us_nonzero_kinds
+        else ""
+    )
+    print(f"Dropped (Userspace queue): {us_dropped}{us_kind_suffix}")
+    print(
+        f"Dropped (Userspace) : {data.get('dropped_alert_snapshots', 0)} alert snapshots, "
+        f"{data.get('ipc_stream_lagged_events', 0)} IPC stream lagged"
+    )
+    print(
+        f"Suppressed (Limiter): {data.get('aggregated_low_signal_count', 0)} low-signal telemetry, "
+        f"{data.get('deduplicated_alerts_count', 0)} repeat alerts deduped"
+    )
+    print(f"aegis-scand Worker  : {scand_str}")
+    print(f"YARA Rule Files     : {data.get('yara_rules_files_loaded')}")
+    print(f"SHA256 Threat Hashes: {data.get('threat_hashes_count')}")
+    ip_rep_exact = int(data.get("ip_reputation_exact_count") or 0)
+    ip_rep_cidrs = int(data.get("ip_reputation_cidr_count") or 0)
+    print(f"IP Reputation Feeds : {ip_rep_exact} IPs, {ip_rep_cidrs} CIDRs")
+    btrfs_avail = bool(data.get("btrfs_available"))
+    btrfs_count = int(data.get("btrfs_snapshots_count") or 0)
+    btrfs_str = (
+        f"AVAILABLE ({btrfs_count} snapshot(s))"
+        if btrfs_avail
+        else "UNAVAILABLE (non-Btrfs or btrfs CLI absent)"
+    )
+    print(f"Btrfs Snapshots     : {btrfs_str}")
+    print(f"ClamAV (clamd)      : {clam_str}")
+    print(f"Memory Event Buffer : {data.get('memory_events_count', 0)} raw/alert events")
+    print(f"Alerts in SQLite    : {data.get('total_events_recorded')}")
+    print(f"Quarantined Files   : {data.get('quarantined_files_count')}")
+    print(f"Allowlist Entries   : {data.get('allowlist_count')}")
+    print(f"Open Findings       : {data.get('open_findings_count')}")
+    return 0
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    if args.follow:
+        stream_events(args.socket)
+        return 0
+
+    resp = send_request(args.socket, {"cmd": "list_events", "limit": args.lines})
+    if resp.get("status") != "ok":
+        raise IpcClientError(resp.get("message", "Unknown error"))
+
+    events = resp.get("data", {}).get("events", [])
+    if not events:
+        print("No events recorded.")
+        return 0
+
+    for ev in events:
+        print_event(ev)
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    target = os.path.abspath(args.path)
+    resp = send_request(args.socket, {"cmd": "scan", "path": target})
+    if resp.get("status") != "ok":
+        raise IpcClientError(resp.get("message", "Scan failed"))
+
+    print(resp.get("message"))
+    data = resp.get("data", {})
+    oversized = data.get("skipped_oversized", 0)
+    if oversized:
+        print(f"Skipped (too large) : {oversized} file(s)")
+    detections = data.get("detections", [])
+    if not detections:
+        print("Verdict: CLEAN (0 detections)")
+        return 0
+
+    print("\n=== MALICIOUS DETECTIONS ===")
+    for hit in detections:
+        print(
+            f"[!] {hit['path']}\n"
+            f"    Engine   : {hit['engine']}\n"
+            f"    Signature: {hit['signature']}\n"
+            f"    SHA256   : {hit['sha256']}"
+        )
+    return 2
+
+
+def cmd_quarantine(args: argparse.Namespace) -> int:
+    if args.quarantine_cmd == "list":
+        resp = send_request(args.socket, {"cmd": "quarantine_list"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to list quarantine"))
+        entries = resp.get("data", {}).get("entries", [])
+        if not entries:
+            print("Quarantine is empty.")
+            return 0
+        for item in entries:
+            state = "RESTORED" if item.get("restored") else "QUARANTINED"
+            print(
+                f"{item['id']} | {state:11} | {item['quarantined_at']} | "
+                f"{item['original_path']} | sha256={item['sha256'][:16]}... | {item['reason']}"
+            )
+        return 0
+
+    if args.quarantine_cmd == "file":
+        target = os.path.abspath(args.path)
+        payload: Dict[str, Any] = {
+            "cmd": "quarantine_file",
+            "path": target,
+            "reason": args.reason,
+        }
+        if args.alert_id:
+            payload["rule_or_alert_id"] = args.alert_id
+        resp = send_request(args.socket, payload)
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to quarantine file"))
+        print(resp.get("message"))
+        return 0
+
+    if args.quarantine_cmd == "restore":
+        resp = send_request(args.socket, {"cmd": "quarantine_restore", "id": args.id})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to restore file"))
+        print(resp.get("message"))
+        return 0
+
+    return 1
+
+
+def cmd_allow(args: argparse.Namespace) -> int:
+    if args.allow_cmd == "list":
+        resp = send_request(args.socket, {"cmd": "allow_list"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to list allowlist"))
+        entries = resp.get("data", {}).get("entries", [])
+        if not entries:
+            print("Allowlist is empty.")
+            return 0
+        for item in entries:
+            print(
+                f"[{item['id']}] kind={item['kind']:6} | value={item['value']} "
+                f"| added={item['added_at']} | comment={item['comment']}"
+            )
+        return 0
+
+    if args.allow_cmd == "add":
+        resp = send_request(
+            args.socket,
+            {
+                "cmd": "allow_add",
+                "kind": args.kind,
+                "value": args.value,
+                "comment": args.comment,
+            },
+        )
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to add allowlist rule"))
+        print(resp.get("message"))
+        return 0
+
+    if args.allow_cmd == "remove":
+        resp = send_request(
+            args.socket,
+            {"cmd": "allow_remove", "value": args.value},
+        )
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to remove allowlist rule"))
+        print(resp.get("message"))
+        return 0
+
+    return 1
+
+
+def cmd_rules(args: argparse.Namespace) -> int:
+    if args.rules_cmd == "reload":
+        resp = send_request(args.socket, {"cmd": "rules_reload"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to reload rules"))
+        print(resp.get("message"))
+        return 0
+
+    if args.rules_cmd == "test":
+        target = os.path.abspath(args.file)
+        resp = send_request(args.socket, {"cmd": "rules_test", "path": target})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Rules test failed"))
+
+        print(resp.get("message"))
+        data = resp.get("data", {})
+        hits = data.get("hits", [])
+        if not hits:
+            print("Result: 0 behavior rules triggered.")
+            return 0
+
+        print("\n=== BEHAVIOR RULE HITS ===")
+        for h in hits:
+            print(
+                f"[!] Rule: {h['rule_id']} ({h['severity'].upper()}) | "
+                f"Action: {h['action']} | Score: +{h['score_added']} (tree={h['cumulative_score']})\n"
+                f"    Alert ID   : {h['alert_id']}\n"
+                f"    Process    : {h['target_comm']} (pid={h['target_pid']}, tree={h['tree_id']})\n"
+                f"    Description: {h['description']}\n"
+                f"    Reason     : {h['reason']}\n"
+                f"    Matched Event Chain:"
+            )
+            for idx, step in enumerate(h.get("matched_events", []), 1):
+                print(
+                    f"      {idx}. [{step['timestamp']}] {step['event_type']} | "
+                    f"pid={step['pid']} ({step['comm']}) | path={step['path']} | id={step['event_id']}"
+                )
+        return 0
+
+    if args.rules_cmd == "explain":
+        resp = send_request(
+            args.socket, {"cmd": "rules_explain", "alert_id": args.alert_id}
+        )
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to explain alert"))
+
+        h = resp.get("data", {}).get("hit", {})
+        print("=== Behavior Alert Explanation ===")
+        print(f"Alert ID        : {h.get('alert_id')}")
+        print(f"Rule ID         : {h.get('rule_id')} ({h.get('severity', '').upper()})")
+        print(f"Description     : {h.get('description')}")
+        print(f"Target Process  : {h.get('target_comm')} (pid={h.get('target_pid')}, tree={h.get('tree_id')})")
+        print(f"Score Added     : +{h.get('score_added')} -> Cumulative Tree Score: {h.get('cumulative_score')}")
+        print(f"Action Taken    : {h.get('action')}")
+        print(f"Reason          : {h.get('reason')}")
+        print(f"Target Process  : {h.get('target_exe')} [comm={h.get('target_comm')}] (pid={h.get('target_pid')}, tree={h.get('tree_id')})")
+        print(f"RPM Ownership   : pkg={h.get('target_rpm') or 'unowned'} (verified={h.get('target_rpm_verified')}) sha256={h.get('target_sha256') or 'n/a'}")
+        print("Matched Event Chain:")
+        lineage = h.get("lineage", [])
+        if lineage:
+            print("Snapshotted Ancestor Lineage:")
+            for idx, hop in enumerate(lineage, 1):
+                print(
+                    f"  Ancestor {idx}: pid={hop['pid']} exe='{hop['exe_path']}' "
+                    f"(comm={hop['comm']}, rpm={hop.get('rpm_package') or 'unowned'}, verified={hop.get('rpm_verified')})"
+                )
+        for idx, step in enumerate(h.get("matched_events", []), 1):
+            print(
+                f"  Step {idx}: [{step['timestamp']}] type={step['event_type']} "
+                f"pid={step['pid']} ({step['comm']}) path='{step['path']}'\n"
+                f"          summary: {step['summary']}"
+            )
+        return 0
+    if args.rules_cmd == "stats":
+        resp = send_request(args.socket, {"cmd": "rules_stats"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to fetch rule stats"))
+
+        rules = resp.get("data", {}).get("rules", [])
+        print("=== Behavior Engine Rule Statistics ===")
+        print(f"{'RULE ID':<38} {'SEV':<8} {'SCORE':<6} {'HITS':<6} {'LAST HIT'}")
+        print("-" * 88)
+        for r in rules:
+            last_hit = r.get("last_hit_at") or "never"
+            print(
+                f"{r['rule_id']:<38} {r['severity'].upper():<8} "
+                f"+{r['score']:<5} {r['hits_count']:<6} {last_hit}"
+            )
+            for tp in r.get("top_processes", []):
+                print(
+                    f"    -> top exe: {tp['exe_path']} (comm={tp['display_comm']}) [{tp['count']} hit(s)]"
+                )
+        return 0
+    raise IpcClientError(f"Unknown rules subcommand: {args.rules_cmd}")
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    if args.now:
+        if os.geteuid() != 0:
+            raise IpcClientError(
+                "Triggering a live feed update requires root: run 'sudo aegisctl update --now'"
+            )
+        units = [
+            ("aegis-update.service", "Step 1/3: Unprivileged network fetch (User=aegis-update)"),
+            ("aegis-update-validate.service", "Step 2/3: Unprivileged sandboxed validation (User=aegis-scand, PrivateNetwork=yes)"),
+            ("aegis-update-apply.service", "Step 3/3: Root atomic rename swap (MemoryDenyWriteExecute=yes)"),
+        ]
+        for unit, desc in units:
+            print(f"[*] {desc}...")
+            rc = subprocess.call(["/usr/bin/systemctl", "start", unit])
+            if rc != 0:
+                raise IpcClientError(
+                    f"{unit} exited with code {rc}. Check 'sudo journalctl -u {unit}'."
+                )
+
+    resp = send_request(args.socket, {"cmd": "update"})
+    if resp.get("status") != "ok":
+        raise IpcClientError(resp.get("message", "Failed to query feed status"))
+
+    feeds = resp.get("data", {}).get("feeds", [])
+    print("=== Threat Intelligence Feeds ===")
+    if not feeds:
+        print("No feed updates recorded yet. Run 'sudo aegisctl update --now' to fetch feeds.")
+        return 0
+
+    for f in feeds:
+        sha_short = f["sha256"][:16] if len(f["sha256"]) >= 16 else f["sha256"]
+        print(
+            f"- {f['feed_name']:22} | status={f['status']:10} | "
+            f"items={f['item_count']:8} | sha256={sha_short} | updated={f['last_updated']}"
+        )
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    resp = send_request(args.socket, {"cmd": "report"})
+    if resp.get("status") != "ok":
+        raise IpcClientError(resp.get("message", "Failed to generate report"))
+
+    report: Dict[str, Any] = resp.get("data", {})
+    status: Dict[str, Any] = report.get("status", {})
+    feeds = report.get("feeds", [])
+    findings = report.get("findings", [])
+    events = report.get("recent_events", [])
+    hygiene_checks = report.get("hygiene_checks", [])
+    audit_runs = report.get("audit_runs", [])
+
+    print("============================================================")
+    print(f"AEGIS UNIFIED SECURITY REPORT ({report.get('generated_at')})")
+    print("============================================================")
+    mode_str = "DRY-RUN" if status.get("dry_run") else "ENFORCING"
+    print(
+        f"Daemon v{status.get('version')} | Mode: {mode_str} | "
+        f"Uptime: {status.get('uptime_seconds')}s | fanotify: {status.get('fanotify_active')}"
+    )
+    print(
+        f"Static Engines: {status.get('threat_hashes_count')} SHA256 hashes, "
+        f"{status.get('yara_rules_files_loaded')} YARA files, "
+        f"clamd={'UP' if status.get('clamd_available') else 'DOWN'}"
+    )
+    print(
+        f"Totals: {status.get('total_events_recorded')} events, "
+        f"{status.get('quarantined_files_count')} quarantined, "
+        f"{status.get('allowlist_count')} allowlisted, "
+        f"{status.get('open_findings_count')} open findings"
+    )
+
+    print("\n--- Security Hygiene ---")
+    if not hygiene_checks:
+        print("No hygiene checks reported.")
+    else:
+        for chk in hygiene_checks:
+            st = str(chk.get("status", "unknown")).upper()
+            print(f"[{st:7}] {chk.get('title')}: {chk.get('summary')}")
+            if st != "PASS" and chk.get("recommendation"):
+                print(f"          Recommendation: {chk['recommendation']}")
+
+    print("\n--- Latest Audit Runs ---")
+    if not audit_runs:
+        print("No audit tool runs recorded yet. Run `aegisctl audit run all` to start one.")
+    else:
+        for run in audit_runs:
+            score_part = f" | score={run['score']}" if run.get("score") is not None else ""
+            mode_tag = " [dry-run]" if run.get("dry_run") else ""
+            print(
+                f"- {run['tool']:12} | status={run['status']:11} | "
+                f"warnings={run.get('warnings_count', 0)}{score_part} | "
+                f"at={run.get('finished_at')}{mode_tag} | {run.get('summary')}"
+            )
+
+    print("\n--- Threat Intelligence Feeds ---")
+    if not feeds:
+        print("No feed updates recorded yet.")
+    else:
+        for feed in feeds:
+            print(
+                f"- {feed['feed_name']:22} | status={feed['status']} | "
+                f"items={feed['item_count']} | updated={feed['last_updated']}"
+            )
+
+    print("\n--- Audit & Runtime Findings ---")
+    if not findings:
+        print("No open findings.")
+    else:
+        for f in findings:
+            print(
+                f"[{f['severity'].upper():8}] ({f['module']}) {f['title']}: "
+                f"{f['description']} -> Remediation: {f['remediation']}"
+            )
+
+    print("\n--- Recent Events ---")
+    if not events:
+        print("No recent events.")
+    else:
+        for ev in events:
+            print_event(ev)
+
+    return 0
+
+
+
+def cmd_tree(args: argparse.Namespace) -> int:
+    if args.tree_cmd == "list":
+        resp = send_request(args.socket, {"cmd": "tree_list"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to list suspended trees"))
+        trees = resp.get("data", {}).get("trees", [])
+        if not trees:
+            print("No suspended process trees.")
+            return 0
+        for item in trees:
+            if item.get("dry_run"):
+                state = "DRY-RUN"
+            elif item.get("kept_suspended"):
+                state = "KEPT-SUSPENDED"
+            else:
+                state = "SUSPENDED"
+            members = item.get("members", [])
+            pids = ",".join(str(m.get("pid")) for m in members)
+            print(
+                f"tree={item['tree_id']} | {state:14} | score={item.get('score', 0):.1f} "
+                f"| rule={item.get('rule_id')} | root={item.get('root_exe')} "
+                f"(pid={item.get('root_pid')}) | members=[{pids}] | at={item.get('suspended_at')}"
+            )
+        return 0
+
+    if args.tree_cmd == "kill":
+        resp = send_request(args.socket, {"cmd": "tree_kill", "tree_id": args.tree_id})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to kill tree"))
+        print(resp.get("message"))
+        return 0
+
+    if args.tree_cmd == "resume":
+        resp = send_request(args.socket, {"cmd": "tree_resume", "tree_id": args.tree_id})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to resume tree"))
+        print(resp.get("message"))
+        return 0
+
+    if args.tree_cmd == "keep-suspended":
+        resp = send_request(
+            args.socket, {"cmd": "tree_keep_suspended", "tree_id": args.tree_id}
+        )
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to mark tree kept-suspended"))
+        print(resp.get("message"))
+        return 0
+
+    return 1
+
+
+def cmd_net(args: argparse.Namespace) -> int:
+    if args.net_cmd == "list":
+        resp = send_request(args.socket, {"cmd": "net_list_blocked"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to list blocked IPs"))
+        entries = resp.get("data", {}).get("entries", [])
+        if not entries:
+            print("No active blocked IPs.")
+            return 0
+        for item in entries:
+            mode = "DRY-RUN" if item.get("dry_run") else "ENFORCED"
+            print(
+                f"{item['ip']:39} | {mode:8} | {item['blocked_at']} -> {item['expires_at']} "
+                f"| {item['reason']}"
+            )
+        return 0
+
+    if args.net_cmd == "block":
+        payload: Dict[str, Any] = {
+            "cmd": "net_block_ip",
+            "ip": args.ip,
+            "reason": args.reason,
+        }
+        if args.timeout is not None:
+            payload["timeout_secs"] = args.timeout
+        resp = send_request(args.socket, payload)
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to block IP"))
+        print(resp.get("message"))
+        return 0
+
+    if args.net_cmd == "unblock":
+        resp = send_request(args.socket, {"cmd": "net_unblock_ip", "ip": args.ip})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to unblock IP"))
+        print(resp.get("message"))
+        return 0
+
+    return 1
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    if args.snapshot_cmd == "list":
+        resp = send_request(args.socket, {"cmd": "snapshot_list"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to list Btrfs snapshots"))
+        data: Dict[str, Any] = resp.get("data", {})
+        avail = "AVAILABLE" if data.get("btrfs_available") else "UNAVAILABLE"
+        print(
+            f"Btrfs: {avail} | source={data.get('source_subvol', '-')} "
+            f"| dir={data.get('snapshot_dir', '-')}"
+        )
+        free_bytes = data.get("free_bytes")
+        free_pct = data.get("free_percent")
+        if free_bytes is not None and free_pct is not None:
+            free_gib = float(free_bytes) / (1024.0 ** 3)
+            print(f"Free Space: {free_gib:.2f} GiB ({float(free_pct):.1f}%)")
+        snaps = data.get("snapshots", [])
+        if not snaps:
+            print("No Aegis Btrfs snapshots found.")
+            return 0
+        for item in snaps:
+            ro_str = "ro" if item.get("read_only", True) else "rw"
+            print(
+                f"{item['name']:44} | {item['kind']:8} | {ro_str} | "
+                f"{item['created_at']} | {item['path']}"
+            )
+        return 0
+
+    if args.snapshot_cmd == "create":
+        payload: Dict[str, Any] = {"cmd": "snapshot_create"}
+        if args.reason is not None:
+            payload["reason"] = args.reason
+        resp = send_request(args.socket, payload)
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to create Btrfs snapshot"))
+        print(resp.get("message"))
+        return 0
+
+    if args.snapshot_cmd == "delete":
+        resp = send_request(args.socket, {"cmd": "snapshot_delete", "name": args.name})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to delete Btrfs snapshot"))
+        print(resp.get("message"))
+        return 0
+
+    if args.snapshot_cmd == "restore-file":
+        resp = send_request(
+            args.socket,
+            {
+                "cmd": "snapshot_restore_file",
+                "snapshot_name": args.name,
+                "rel_path": args.rel_path,
+            },
+        )
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to restore file from snapshot"))
+        print(resp.get("message"))
+        return 0
+
+    if args.snapshot_cmd == "rollback-plan":
+        resp = send_request(
+            args.socket, {"cmd": "snapshot_rollback_plan", "name": args.name}
+        )
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to build rollback plan"))
+        plan: Dict[str, Any] = resp.get("data", {})
+        print(f"=== Btrfs Rollback Plan: {plan.get('snapshot_name')} ===")
+        print(f"Source Subvolume : {plan.get('source_subvol')}")
+        print(f"Snapshot Path    : {plan.get('snapshot_path')}")
+        if plan.get("warning"):
+            print(f"\nWARNING: {plan['warning']}\n")
+        for step in plan.get("steps", []):
+            print(f"  {step}")
+        return 0
+
+    return 1
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    if args.audit_cmd == "status":
+        resp = send_request(args.socket, {"cmd": "audit_status"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to query audit status"))
+        data: Dict[str, Any] = resp.get("data", {})
+        running = data.get("running_tools", [])
+        latest_runs = data.get("latest_runs", [])
+        history = data.get("history", [])
+        print(f"Running audit tools: {', '.join(running) if running else 'none'}")
+        print("\n--- Latest Run Per Tool ---")
+        if not latest_runs:
+            print("No audit runs recorded yet.")
+        else:
+            for run in latest_runs:
+                score_part = f" | score={run['score']}" if run.get("score") is not None else ""
+                mode_tag = " [dry-run]" if run.get("dry_run") else ""
+                print(
+                    f"- {run['tool']:12} | status={run['status']:11} | "
+                    f"warnings={run.get('warnings_count', 0)}{score_part} | "
+                    f"at={run.get('finished_at')}{mode_tag} | {run.get('summary')}"
+                )
+        if history:
+            print(f"\n--- Recent Audit History ({len(history)}) ---")
+            for run in history[:10]:
+                print(
+                    f"  {run.get('finished_at')} | {run['tool']:10} | "
+                    f"{run['status']:11} | warnings={run.get('warnings_count', 0)}"
+                )
+        return 0
+
+    if args.audit_cmd == "hygiene":
+        resp = send_request(args.socket, {"cmd": "audit_hygiene"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to evaluate security hygiene"))
+        data = resp.get("data", {})
+        print(f"=== Host Security Hygiene ({data.get('checked_at', '-')}) ===")
+        checks = data.get("checks", [])
+        if not checks:
+            print("No hygiene checks returned.")
+            return 0
+        for chk in checks:
+            st = str(chk.get("status", "unknown")).upper()
+            print(f"[{st:7}] {chk.get('title')}: {chk.get('summary')}")
+            if chk.get("recommendation"):
+                print(f"          Recommendation: {chk['recommendation']}")
+        return 0
+
+    if args.audit_cmd == "run":
+        resp = send_request(args.socket, {"cmd": "audit_run", "tool": args.tool})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to queue audit run"))
+        print(resp.get("message"))
+        return 0
+
+    return 1
+
+
+def cmd_db(args: argparse.Namespace) -> int:
+    if args.db_cmd == "status":
+        resp = send_request(args.socket, {"cmd": "db_status"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to query database status"))
+        data: Dict[str, Any] = resp.get("data", {})
+        print(f"Database Path    : {data.get('db_path', '-')}")
+        print(f"DB Size          : {data.get('db_size_bytes', 0)} bytes")
+        print(f"WAL Size         : {data.get('wal_size_bytes', 0)} bytes")
+        print(
+            f"Pages            : {data.get('page_count', 0)} "
+            f"(page_size={data.get('page_size', 0)} bytes)"
+        )
+        print(
+            f"Freelist         : {data.get('freelist_count', 0)} pages "
+            f"(reclaimable={data.get('reclaimable_bytes', 0)} bytes)"
+        )
+        print(f"Auto-Vacuum Mode : {data.get('auto_vacuum_mode', 'unknown')}")
+        return 0
+
+    if args.db_cmd == "vacuum":
+        resp = send_request(args.socket, {"cmd": "db_vacuum"})
+        if resp.get("status") != "ok":
+            raise IpcClientError(resp.get("message", "Failed to compact database"))
+        print(resp.get("message"))
+        return 0
+
+    return 1
+
+
+def _safe_ipc_query(
+    socket_path: str, cmd: str, timeout: float = 30.0
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Executes a read-only IPC query and degrades gracefully on transport/daemon errors."""
+    try:
+        resp = send_request(socket_path, {"cmd": cmd}, timeout=timeout)
+    except (IpcClientError, OSError, ValueError) as exc:
+        return None, str(exc)
+    if not isinstance(resp, dict):
+        return None, f"malformed response for '{cmd}'"
+    if resp.get("status") != "ok":
+        return None, str(resp.get("message") or f"IPC '{cmd}' returned status={resp.get('status')}")
+    data = resp.get("data")
+    if isinstance(data, dict):
+        return data, None
+    return {}, None
+
+
+def evaluate_doctor_checks(
+    status: Optional[Dict[str, Any]],
+    hygiene: Optional[Dict[str, Any]],
+    snapshots: Optional[Dict[str, Any]],
+    db_status: Optional[Dict[str, Any]],
+    rules_stats: Optional[Dict[str, Any]],
+    max_rule_hits: int = 10,
+    errors: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Pure enforce-readiness preflight evaluator over read-only IPC payloads."""
+    errs = errors or {}
+    checks: List[Dict[str, str]] = []
+
+    def add_check(
+        check_id: str,
+        title: str,
+        level: str,
+        detail: str,
+        recommendation: str = "",
+    ) -> None:
+        checks.append(
+            {
+                "id": check_id,
+                "title": title,
+                "status": level,
+                "detail": detail,
+                "recommendation": recommendation,
+            }
+        )
+
+    # 1. Core daemon reachability
+    mode = "unknown"
+    if status is None:
+        add_check(
+            "daemon_status",
+            "Daemon Connectivity",
+            "fail",
+            f"aegisd unreachable: {errs.get('status', 'no response')}",
+            "Verify aegisd.service is running and your user is in the 'aegis' group.",
+        )
+    else:
+        mode = str(status.get("mode", "unknown"))
+        version = str(status.get("version", "unknown"))
+        uptime = int(status.get("uptime_seconds", 0))
+        add_check(
+            "daemon_status",
+            "Daemon Connectivity",
+            "pass",
+            f"aegisd v{version} reachable (mode={mode}, uptime={uptime}s)",
+        )
+
+        # 2. eBPF sensor health
+        ebpf_status = str(status.get("ebpf_status", "UNKNOWN"))
+        attached = int(status.get("ebpf_attached_hooks", 0))
+        total_hooks = int(status.get("ebpf_total_hooks", 0))
+        k_drops = int(status.get("ebpf_dropped_events", 0))
+        u_drops = int(status.get("ebpf_userspace_dropped_events", 0))
+        ebpf_active = (
+            ebpf_status.strip().upper().startswith("ACTIVE")
+            and total_hooks > 0
+            and attached == total_hooks
+        )
+        if not ebpf_active:
+            add_check(
+                "ebpf_sensor",
+                "eBPF Kernel Sensor",
+                "fail",
+                f"eBPF status={ebpf_status} (attached {attached}/{total_hooks} hooks)",
+                "Inspect `journalctl -u aegisd.service` for CO-RE eBPF attachment failures before enforcing.",
+            )
+        elif k_drops > 0 or u_drops > 0:
+            add_check(
+                "ebpf_sensor",
+                "eBPF Kernel Sensor",
+                "warn",
+                f"eBPF active ({attached}/{total_hooks} hooks) with drops (kernel={k_drops}, userspace={u_drops})",
+                "Consider increasing ebpf_ringbuf_bytes or ebpf_queue_capacity if drops keep rising.",
+            )
+        else:
+            add_check(
+                "ebpf_sensor",
+                "eBPF Kernel Sensor",
+                "pass",
+                f"eBPF active ({attached}/{total_hooks} hooks, 0 drops)",
+            )
+
+        # 3. Fanotify exec monitor
+        fanotify_active = bool(status.get("fanotify_active", False))
+        exec_timeouts = int(status.get("fanotify_exec_timeouts", 0))
+        if not fanotify_active:
+            add_check(
+                "fanotify_exec",
+                "Fanotify Exec Monitor",
+                "fail",
+                "Fanotify execution monitor is inactive",
+                "Check CAP_SYS_ADMIN and fanotify_watch_paths in /etc/aegis/config.toml.",
+            )
+        elif exec_timeouts > 0:
+            add_check(
+                "fanotify_exec",
+                "Fanotify Exec Monitor",
+                "warn",
+                f"Fanotify active, but {exec_timeouts} exec scan timeout(s) failed open",
+                "Check aegis-scand latency and scanner.fanotify_timeout_ms before enforcing.",
+            )
+        else:
+            add_check(
+                "fanotify_exec",
+                "Fanotify Exec Monitor",
+                "pass",
+                "Fanotify active (0 exec timeouts)",
+            )
+
+        # 4. Scan worker (aegis-scand)
+        scand_online = bool(status.get("scand_online", False))
+        yara_files = int(status.get("yara_rules_files_loaded", 0))
+        if not scand_online:
+            add_check(
+                "scand_worker",
+                "Static Scan Worker (aegis-scand)",
+                "fail",
+                "aegis-scand is offline or unreachable",
+                "Start and verify aegis-scand.service before enabling enforce mode.",
+            )
+        else:
+            add_check(
+                "scand_worker",
+                "Static Scan Worker (aegis-scand)",
+                "pass",
+                f"aegis-scand online (pid={status.get('scand_pid')}, yara_files={yara_files})",
+            )
+
+    # 5. SELinux & Host Hygiene (from audit_hygiene)
+    hygiene_summary_note: Optional[str] = None
+    if hygiene is None:
+        add_check(
+            "selinux_enforcing",
+            "SELinux Enforcement",
+            "warn",
+            f"Unable to query audit_hygiene: {errs.get('audit_hygiene', 'unavailable')}",
+            "Run `aegisctl audit hygiene` and `getenforce` to verify SELinux is Enforcing.",
+        )
+    else:
+        raw_checks = hygiene.get("checks", [])
+        if not isinstance(raw_checks, list):
+            raw_checks = []
+        by_id = {
+            str(c.get("id", "")): c for c in raw_checks if isinstance(c, dict)
+        }
+        non_pass_all = [
+            f"{c.get('id', 'unknown')} ({c.get('status', 'unknown')})"
+            for c in raw_checks
+            if isinstance(c, dict) and str(c.get("status", "unknown")).lower() != "pass"
+        ]
+        if non_pass_all:
+            hygiene_summary_note = (
+                f"{len(non_pass_all)} host hygiene check(s) non-pass: "
+                + ", ".join(non_pass_all)
+                + "; run 'aegisctl audit hygiene' for remediation."
+            )
+
+        se = by_id.get("selinux_enforcing")
+        if se is None:
+            add_check(
+                "selinux_enforcing",
+                "SELinux Enforcement",
+                "warn",
+                "SELinux hygiene check not reported by daemon",
+                "Verify `getenforce` returns Enforcing.",
+            )
+        else:
+            se_status = str(se.get("status", "unknown")).lower()
+            se_summary = str(se.get("summary", ""))
+            se_rec = str(se.get("recommendation", ""))
+            if se_status == "pass":
+                add_check("selinux_enforcing", "SELinux Enforcement", "pass", se_summary)
+            elif se_status == "fail":
+                add_check(
+                    "selinux_enforcing",
+                    "SELinux Enforcement",
+                    "fail",
+                    se_summary or "SELinux is not in Enforcing mode",
+                    se_rec or "Enable SELinux Enforcing mode before switching Aegis to enforce.",
+                )
+            else:
+                add_check(
+                    "selinux_enforcing",
+                    "SELinux Enforcement",
+                    "warn",
+                    se_summary or f"SELinux status={se_status}",
+                    se_rec or "Verify SELinux enforcement status with `getenforce`.",
+                )
+
+        other_non_pass = [
+            f"{c.get('id', 'unknown')} ({c.get('status', 'unknown')})"
+            for c in raw_checks
+            if isinstance(c, dict)
+            and str(c.get("id", "")) != "selinux_enforcing"
+            and str(c.get("status", "unknown")).lower() != "pass"
+        ]
+        if other_non_pass:
+            add_check(
+                "host_hygiene",
+                "Host Security Hygiene",
+                "warn",
+                f"Non-pass hygiene check(s): {', '.join(other_non_pass)}",
+                "Run `aegisctl audit hygiene` to review recommendations.",
+            )
+        else:
+            add_check(
+                "host_hygiene",
+                "Host Security Hygiene",
+                "pass",
+                f"All {len(raw_checks)} host hygiene check(s) passed",
+            )
+
+    # 6. Behavior rules dry-run noise threshold
+    if rules_stats is None:
+        add_check(
+            "behavior_rules_noise",
+            "Behavior Rule False-Positive Noise",
+            "warn",
+            f"Unable to query rules_stats: {errs.get('rules_stats', 'unavailable')}",
+            "Run `aegisctl rules stats` to check for noisy rules before enforcing.",
+        )
+    else:
+        rules = rules_stats.get("rules", [])
+        if not isinstance(rules, list):
+            rules = []
+        noisy = [
+            f"{r.get('rule_id', '?')} ({int(r.get('hits_count', 0))} hits)"
+            for r in rules
+            if isinstance(r, dict)
+            and r.get("enabled", True)
+            and int(r.get("hits_count", 0)) > max_rule_hits
+        ]
+        if noisy:
+            add_check(
+                "behavior_rules_noise",
+                "Behavior Rule False-Positive Noise",
+                "warn",
+                f"{len(noisy)} enabled rule(s) exceed --max-rule-hits={max_rule_hits}: {', '.join(noisy)}",
+                "Inspect alerts with `aegisctl rules stats` / `explain` and allowlist only verified RPMs or canonical exe paths (never comm).",
+            )
+        elif not rules and (status is None or int(status.get("behavior_rules_loaded", 0)) == 0):
+            add_check(
+                "behavior_rules_noise",
+                "Behavior Rule False-Positive Noise",
+                "warn",
+                "0 behavior rules loaded",
+                "Check /etc/aegis/rules.d/*.yaml and run `aegisctl rules reload`.",
+            )
+        else:
+            add_check(
+                "behavior_rules_noise",
+                "Behavior Rule False-Positive Noise",
+                "pass",
+                f"{len(rules)} rule(s) inspected; none exceed --max-rule-hits={max_rule_hits}",
+            )
+
+    # 7. Btrfs snapshot rollback readiness
+    if snapshots is None:
+        add_check(
+            "btrfs_snapshots",
+            "Btrfs Snapshot Readiness",
+            "warn",
+            f"Unable to query snapshot_list: {errs.get('snapshot_list', 'unavailable')}",
+            "Ensure a recent backup or Btrfs snapshot exists before enabling enforce mode.",
+        )
+    else:
+        btrfs_avail = bool(snapshots.get("btrfs_available", False))
+        snap_list = snapshots.get("snapshots", [])
+        if not isinstance(snap_list, list):
+            snap_list = []
+        free_pct = snapshots.get("free_percent")
+        if not btrfs_avail:
+            add_check(
+                "btrfs_snapshots",
+                "Btrfs Snapshot Readiness",
+                "warn",
+                "Btrfs snapshot support unavailable on configured subvolume",
+                "Take a manual backup before switching to enforce mode.",
+            )
+        elif free_pct is not None and float(free_pct) < 10.0:
+            add_check(
+                "btrfs_snapshots",
+                "Btrfs Snapshot Readiness",
+                "warn",
+                f"Btrfs available ({len(snap_list)} snapshot(s)), but free space is low ({float(free_pct):.1f}%)",
+                "Free disk space or prune old snapshots before enabling enforce mode.",
+            )
+        elif len(snap_list) == 0:
+            add_check(
+                "btrfs_snapshots",
+                "Btrfs Snapshot Readiness",
+                "warn",
+                "Btrfs available, but 0 Aegis snapshots exist yet",
+                "Create a pre-enforce read-only snapshot before switching to enforce mode.",
+            )
+        else:
+            add_check(
+                "btrfs_snapshots",
+                "Btrfs Snapshot Readiness",
+                "pass",
+                f"Btrfs available with {len(snap_list)} read-only snapshot(s)",
+            )
+
+    # 8. SQLite DB & WAL health
+    if db_status is None:
+        add_check(
+            "sqlite_health",
+            "SQLite Database Health",
+            "warn",
+            f"Unable to query db_status: {errs.get('db_status', 'unavailable')}",
+            "Run `aegisctl db status` to inspect database and WAL sizes.",
+        )
+    else:
+        wal_bytes = int(db_status.get("wal_size_bytes", 0))
+        reclaimable = int(db_status.get("reclaimable_bytes", 0))
+        av_mode = str(db_status.get("auto_vacuum_mode", "unknown"))
+        limit_bytes = 64 * 1024 * 1024
+        if wal_bytes > limit_bytes or reclaimable > limit_bytes:
+            add_check(
+                "sqlite_health",
+                "SQLite Database Health",
+                "warn",
+                f"Large WAL/freelist (wal={wal_bytes}B, reclaimable={reclaimable}B, auto_vacuum={av_mode})",
+                "Run `aegisctl db vacuum` to compact aegis.db and checkpoint the WAL.",
+            )
+        elif av_mode != "incremental":
+            add_check(
+                "sqlite_health",
+                "SQLite Database Health",
+                "warn",
+                f"auto_vacuum_mode={av_mode} (expected 'incremental')",
+                "Run `aegisctl db vacuum` to enable incremental auto_vacuum.",
+            )
+        else:
+            add_check(
+                "sqlite_health",
+                "SQLite Database Health",
+                "pass",
+                f"SQLite healthy (wal={wal_bytes}B, reclaimable={reclaimable}B, auto_vacuum={av_mode})",
+            )
+
+    pass_count = sum(1 for c in checks if c["status"] == "pass")
+    warn_count = sum(1 for c in checks if c["status"] == "warn")
+    fail_count = sum(1 for c in checks if c["status"] == "fail")
+
+    if fail_count > 0:
+        verdict = "NOT READY FOR ENFORCE"
+    elif warn_count > 0:
+        verdict = "READY WITH WARNINGS"
+    else:
+        verdict = "READY FOR ENFORCE"
+
+    return {
+        "verdict": verdict,
+        "ready": fail_count == 0,
+        "strict_ready": fail_count == 0 and warn_count == 0,
+        "mode": mode,
+        "max_rule_hits": max_rule_hits,
+        "pass_count": pass_count,
+        "warn_count": warn_count,
+        "fail_count": fail_count,
+        "checks": checks,
+        "hygiene_summary_note": hygiene_summary_note,
+    }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    if args.max_rule_hits < 0:
+        raise IpcClientError("--max-rule-hits must be >= 0")
+
+    errors: Dict[str, str] = {}
+    status_data, err = _safe_ipc_query(args.socket, "status")
+    if err:
+        errors["status"] = err
+
+    if status_data is not None:
+        hygiene_data, err = _safe_ipc_query(args.socket, "audit_hygiene")
+        if err:
+            errors["audit_hygiene"] = err
+        snapshots_data, err = _safe_ipc_query(args.socket, "snapshot_list")
+        if err:
+            errors["snapshot_list"] = err
+        db_data, err = _safe_ipc_query(args.socket, "db_status")
+        if err:
+            errors["db_status"] = err
+        rules_data, err = _safe_ipc_query(args.socket, "rules_stats")
+        if err:
+            errors["rules_stats"] = err
+    else:
+        hygiene_data = None
+        snapshots_data = None
+        db_data = None
+        rules_data = None
+        for missing_cmd in ("audit_hygiene", "snapshot_list", "db_status", "rules_stats"):
+            errors[missing_cmd] = errors.get("status", "aegisd unreachable")
+
+    report = evaluate_doctor_checks(
+        status=status_data,
+        hygiene=hygiene_data,
+        snapshots=snapshots_data,
+        db_status=db_data,
+        rules_stats=rules_data,
+        max_rule_hits=args.max_rule_hits,
+        errors=errors,
+    )
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print("=== Aegis Enforce-Mode Preflight (aegisctl doctor) ===")
+        print(
+            f"Mode: {report['mode']} | "
+            f"PASS={report['pass_count']} WARN={report['warn_count']} FAIL={report['fail_count']}"
+        )
+        print()
+        for check in report["checks"]:
+            tag = check["status"].upper()
+            print(f"[{tag}] {check['title']}: {check['detail']}")
+            if check["status"] != "pass" and check.get("recommendation"):
+                print(f"       -> {check['recommendation']}")
+        if report.get("hygiene_summary_note"):
+            print(f"\nHygiene Note: {report['hygiene_summary_note']}")
+        print(f"\nVerdict: {report['verdict']}")
+
+    if report["fail_count"] > 0:
+        return 1
+    if args.strict and report["warn_count"] > 0:
+        return 1
+    return 0
+
+
+def cmd_service(args: argparse.Namespace) -> int:
+    import subprocess
+    services = ["aegisd.service", "aegis-scand.service", "aegis-update.timer"]
+    
+    if args.action == "start":
+        print("Starting Aegis services...")
+        subprocess.run(["systemctl", "start"] + services)
+    elif args.action == "stop":
+        print("Stopping Aegis services...")
+        # Include the transient update service when stopping
+        subprocess.run(["systemctl", "stop"] + services + ["aegis-update.service"])
+    elif args.action == "restart":
+        print("Restarting Aegis services...")
+        subprocess.run(["systemctl", "restart"] + services)
+    elif args.action == "status":
+        subprocess.run(["systemctl", "status"] + services)
+    
+    print("Done.")
+    return 0
+
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Aegis Control CLI")
+    parser.add_argument("--socket", default="/run/aegis/aegis.sock", help="Path to Aegis IPC socket")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # status
+    p_status = sub.add_parser("status", help="Show daemon status")
+    p_status.set_defaults(func=cmd_status)
+
+    # events
+    p_events = sub.add_parser("events", help="List or stream security events")
+    p_events.add_argument("-n", "--lines", type=int, default=50, help="Number of recent events to show")
+    p_events.add_argument("-f", "--follow", action="store_true", help="Stream live events")
+    p_events.set_defaults(func=cmd_events)
+
+    # scan
+    p_scan = sub.add_parser("scan", help="Scan a file or directory")
+    p_scan.add_argument("path", help="Path to scan")
+    p_scan.set_defaults(func=cmd_scan)
+
+    # quarantine
+    p_quarantine = sub.add_parser("quarantine", help="Manage quarantined files")
+    q_sub = p_quarantine.add_subparsers(dest="quarantine_cmd", required=True)
+    q_sub.add_parser("list", help="List quarantined files")
+    q_file = q_sub.add_parser("file", help="Quarantine a file")
+    q_file.add_argument("path", help="Path to file to quarantine")
+    q_file.add_argument("--reason", required=True, help="Reason for quarantining this file")
+    q_file.add_argument("--alert-id", default=None, help="Optional associated alert or rule ID")
+    q_restore = q_sub.add_parser("restore", help="Restore a quarantined file")
+    q_restore.add_argument("id", help="Quarantine ID to restore")
+    p_quarantine.set_defaults(func=cmd_quarantine)
+
+    # allowlist
+    p_allow = sub.add_parser("allowlist", help="Manage allowlist")
+    a_sub = p_allow.add_subparsers(dest="allow_cmd", required=True)
+    a_sub.add_parser("list", help="List allowlist entries")
+    a_add = a_sub.add_parser("add", help="Add to allowlist")
+    a_add.add_argument("kind", choices=["path", "sha256", "rpm"], help="Kind of allowlist entry")
+    a_add.add_argument("value", help="Value to allowlist")
+    a_add.add_argument("-c", "--comment", required=True, help="Reason for allowlisting")
+    a_remove = a_sub.add_parser("remove", help="Remove from allowlist")
+    a_remove.add_argument("value", help="Value to remove")
+    p_allow.set_defaults(func=cmd_allow)
+
+
+    # update
+    p_update = sub.add_parser("update", help="Force threat intelligence update")
+    p_update.add_argument("--now", action="store_true", help="Run update immediately")
+    p_update.set_defaults(func=cmd_update)
+
+    # report
+    p_report = sub.add_parser("report", help="Generate unified security report")
+    p_report.set_defaults(func=cmd_report)
+
+    # rules
+    p_rules = sub.add_parser("rules", help="Manage, test, and explain behavior rules")
+    rules_sub = p_rules.add_subparsers(dest="rules_cmd", required=True)
+    rules_sub.add_parser("reload", help="Validate and hot-reload /etc/aegis/rules.d/*.yaml")
+    r_test = rules_sub.add_parser("test", help="Replay an events.jsonl file against loaded behavior rules")
+    r_test.add_argument("file", help="Path to events.jsonl file")
+    r_explain = rules_sub.add_parser("explain", help="Show the matched event chain for a behavior alert ID")
+    r_explain.add_argument("alert_id", help="Behavior alert UUID")
+    rules_sub.add_parser("stats", help="Show per-rule hit counts, last hit time, and top triggering executables")
+    p_rules.set_defaults(func=cmd_rules)
+
+    # tree
+    p_tree = sub.add_parser("tree", help="Inspect and manage suspended process trees")
+    tree_sub = p_tree.add_subparsers(dest="tree_cmd", required=True)
+    tree_sub.add_parser("list", help="List currently suspended process trees")
+    t_kill = tree_sub.add_parser("kill", help="Terminate a suspended process tree (SIGKILL)")
+    t_kill.add_argument("tree_id", type=int, help="Suspended tree ID to terminate")
+    t_resume = tree_sub.add_parser(
+        "resume", help="Resume a suspended process tree (SIGCONT; requires Polkit for non-root)"
+    )
+    t_resume.add_argument("tree_id", type=int, help="Suspended tree ID to resume")
+    t_keep = tree_sub.add_parser(
+        "keep-suspended", help="Keep a suspended process tree frozen indefinitely"
+    )
+    t_keep.add_argument("tree_id", type=int, help="Suspended tree ID to keep suspended")
+    p_tree.set_defaults(func=cmd_tree)
+
+    # net
+    p_net = sub.add_parser("net", help="Manage temporary nftables IP blocks via aegis-netd")
+    net_sub = p_net.add_subparsers(dest="net_cmd", required=True)
+    net_sub.add_parser("list", help="List currently blocked IPs")
+    n_block = net_sub.add_parser("block", help="Temporarily block an IP address")
+    n_block.add_argument("ip", help="IPv4 or IPv6 address to block")
+    n_block.add_argument("--reason", required=True, help="Reason for blocking this IP")
+    n_block.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Block duration in seconds (clamped 10..86400, default 3600)",
+    )
+    n_unblock = net_sub.add_parser("unblock", help="Unblock an IP address")
+    n_unblock.add_argument("ip", help="IPv4 or IPv6 address to unblock")
+    p_net.set_defaults(func=cmd_net)
+
+    # snapshot
+    p_snap = sub.add_parser("snapshot", help="Manage read-only Btrfs anti-ransomware snapshots")
+    snap_sub = p_snap.add_subparsers(dest="snapshot_cmd", required=True)
+    snap_sub.add_parser("list", help="List Aegis-managed read-only Btrfs snapshots")
+    s_create = snap_sub.add_parser(
+        "create", help="Create a manual read-only Btrfs snapshot (requires Polkit for non-root)"
+    )
+    s_create.add_argument("--reason", default=None, help="Optional reason for manual snapshot")
+    s_delete = snap_sub.add_parser(
+        "delete", help="Delete an Aegis-managed Btrfs snapshot (requires Polkit for non-root)"
+    )
+    s_delete.add_argument("name", help="Validated Aegis snapshot name to delete")
+    s_restore = snap_sub.add_parser(
+        "restore-file",
+        help="Safely restore a single regular file from a read-only snapshot (requires Polkit for non-root)",
+    )
+    s_restore.add_argument("name", help="Validated Aegis snapshot name")
+    s_restore.add_argument(
+        "rel_path", help="Relative path inside the subvolume (e.g. alice/Documents/report.pdf)"
+    )
+    s_plan = snap_sub.add_parser(
+        "rollback-plan", help="Show an explicit read-only full-subvolume recovery plan"
+    )
+    s_plan.add_argument("name", help="Validated Aegis snapshot name")
+    p_snap.set_defaults(func=cmd_snapshot)
+
+    # audit
+    p_audit = sub.add_parser(
+        "audit", help="Run read-only security audits (AIDE/Lynis/rkhunter/chkrootkit) and hygiene checks"
+    )
+    audit_sub = p_audit.add_subparsers(dest="audit_cmd", required=True)
+    audit_sub.add_parser("status", help="Show running audit tools, latest per-tool results, and history")
+    audit_sub.add_parser("hygiene", help="Evaluate read-only host security hygiene checks")
+    a_run = audit_sub.add_parser(
+        "run", help="Queue a read-only audit tool run in the background (requires Polkit for non-root)"
+    )
+    a_run.add_argument(
+        "tool",
+        choices=["aide", "lynis", "rkhunter", "chkrootkit", "all"],
+        help="Audit tool to run (or 'all' to run installed tools sequentially)",
+    )
+    p_audit.set_defaults(func=cmd_audit)
+
+    # db
+    p_db = sub.add_parser("db", help="Inspect and compact Aegis's internal SQLite database")
+    db_sub = p_db.add_subparsers(dest="db_cmd", required=True)
+    db_sub.add_parser("status", help="Show SQLite DB/WAL sizes, freelist pages, and auto_vacuum mode")
+    db_sub.add_parser(
+        "vacuum",
+        help="Compact aegis.db, enable incremental auto_vacuum, and checkpoint WAL (requires Polkit for non-root)",
+    )
+    p_db.set_defaults(func=cmd_db)
+
+    # doctor
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="Read-only enforce-mode preflight check across sensors, SELinux, rules, snapshots, and DB",
+    )
+    p_doctor.add_argument(
+        "--max-rule-hits",
+        type=int,
+        default=10,
+        help="Warn if any enabled behavior rule exceeded this many hits (default: 10)",
+    )
+    p_doctor.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON preflight report",
+    )
+    p_doctor.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero if any warning is present (not just failures)",
+    )
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    # service
+    p_service = sub.add_parser("service", help="Manage Aegis systemd services (start, stop, restart)")
+    p_service.add_argument("action", choices=["start", "stop", "restart", "status"], help="The systemd action to perform")
+    p_service.set_defaults(func=cmd_service)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except IpcClientError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

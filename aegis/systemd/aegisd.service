@@ -1,0 +1,51 @@
+[Unit]
+Description=Aegis Offline-First Dynamic Defence Daemon
+Documentation=man:aegisd(8)
+After=local-fs.target systemd-journald.service aegis-scand.service
+Wants=aegis-scand.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/aegisd --config /etc/aegis/config.toml
+Restart=always
+RestartSec=2s
+StartLimitIntervalSec=0
+
+RuntimeDirectory=aegis
+RuntimeDirectoryMode=0750
+StateDirectory=aegis
+StateDirectoryMode=0755
+ConfigurationDirectory=aegis
+ConfigurationDirectoryMode=0750
+
+# Complete network isolation
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+# Filesystem & kernel hardening (MemoryDenyWriteExecute=yes strictly enforced!)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/aegis /run/aegis /run/aegis-scand -/run/aegis-netd -/home/.aegis-snapshots
+PrivateTmp=false
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+LimitCORE=0
+UMask=0027
+
+# Capability bounding set
+LimitMEMLOCK=infinity
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_KILL CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_NET_ADMIN
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
